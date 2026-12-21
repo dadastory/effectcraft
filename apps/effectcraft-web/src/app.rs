@@ -95,6 +95,11 @@ impl eframe::App for WebApp {
     /// Take dropped files out of `raw_input` before eframe can replay them on a hidden tab, read them asynchronously
     /// through `open_or_import`, then run the shared app's input hook.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some((percent, dark)) = ctx.data_mut(|data| data.remove_temp::<(u16, bool)>(egui::Id::unique("page-appearance"))) {
+            self.app.session.prefs.appearance.ui_scale = u32::from(percent);
+            self.app.session.prefs.appearance.appearance_mode = if dark { "dark" } else { "light" }.into();
+            self.app.apply_prefs(ctx);
+        }
         // Files dropped on the page are input: read them here, where the browser's drop event is
         // still the current pass's, not from a later (possibly logic-only) tick.
         //
@@ -306,4 +311,18 @@ async fn mount(canvas_id: String, asset_base: String) -> Result<(), JsValue> {
         return Err("mount cancelled".into());
     }
     Ok(())
+}
+
+/// Hand changes to the native input pass without borrowing an active frame.
+#[wasm_bindgen::prelude::wasm_bindgen(js_name = setAppearance)]
+pub fn set_appearance(percent: u16, dark: bool) {
+    if !(100..=125).contains(&percent) {
+        return;
+    }
+    CTX.with_borrow(|slot| {
+        if let Some(ctx) = slot {
+            ctx.data_mut(|data| data.insert_temp(eframe::egui::Id::unique("page-appearance"), (percent, dark)));
+            ctx.request_repaint();
+        }
+    });
 }
