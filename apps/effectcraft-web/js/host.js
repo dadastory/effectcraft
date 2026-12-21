@@ -13,7 +13,13 @@
 /// The physical D key counts on layouts where it types no ASCII letter (e.g. Cyrillic), because
 /// eframe falls back to the key code there; it does not on Dvorak, where it types E.
 /// eframe still receives the key; other chords and HTML inputs keep their browser behavior.
+let page = null;
+function afterRegistration(fn) {
+  const current = page;
+  queueMicrotask(() => { if (current && page === current) fn(); });
+}
 export function installCanvasShortcuts(canvas) {
+  page = { canvas, lifetime: new AbortController() };
   canvas.addEventListener("keydown", (event) => {
     if (event.target === canvas && (event.ctrlKey || event.metaKey)
       && !event.shiftKey && !event.altKey && !event.isComposing
@@ -21,7 +27,7 @@ export function installCanvasShortcuts(canvas) {
         || (event.code === "KeyD" && !/^[a-z]$/i.test(event.key)))) {
       event.preventDefault();
     }
-  }, { capture: true });
+  }, { capture: true, signal: page.lifetime.signal });
 }
 
 // ------------------------------------------------------------------ storage
@@ -182,6 +188,7 @@ let pendingPush = [];
 let generation = 0;
 
 function context() {
+  if (!page) return null;
   if (!ctx) {
     const AC = self.AudioContext || self.webkitAudioContext;
     if (!AC) return null;
@@ -198,7 +205,7 @@ function unlock() {
 /// Install the user-gesture unlock (called once at startup).
 export function audioInstallUnlock() {
   for (const ev of ["pointerdown", "keydown", "touchend"]) {
-    self.addEventListener(ev, unlock, { capture: true, passive: true });
+    page.canvas.addEventListener(ev, unlock, { capture: true, passive: true, signal: page.lifetime.signal });
   }
 }
 
@@ -247,6 +254,7 @@ export async function audioStart(workletUrl) {
       node.port.onmessage = (e) => { if (e.data?.underrun) underruns += e.data.underrun; };
       kind = "worklet";
     } catch (e) {
+      if (gen !== generation) return;
       console.warn("audio: AudioWorklet unavailable, using ScriptProcessorNode", e);
       node = null;
     }
@@ -307,7 +315,13 @@ export function audioStop() {
   pendingPush = [];
   if (node) {
     try { node.disconnect(); } catch {}
-    if (kind === "worklet") node.port.postMessage("stop");
+    if (kind === "worklet") {
+      node.port.onmessage = null;
+      node.port.postMessage("stop");
+      node.port.close();
+    } else {
+      node.onaudioprocess = null;
+    }
   }
   node = null;
   spQueue = [];
@@ -343,7 +357,7 @@ function spawn(base) {
     };
     worker.onerror = (e) => rej(new Error(e.message || "worker failed to start"));
   });
-  worker.postMessage({ type: "init", module: self.effectcraftModule ?? null, base, gpu: jobWorkerGpu });
+  worker.postMessage({ type: "init", module: null, base, gpu: jobWorkerGpu });
   return w;
 }
 
@@ -358,7 +372,7 @@ export function workerRun(id, json, files, base, onMessage) {
   } catch (e) {
     // `new Worker` throws at once when the page's origin is opaque (a sandboxed iframe): the job
     // fails like one whose worker didn't start.
-    setTimeout(() => onMessage("error", String(e?.message || e), null, null));
+    afterRegistration(() => onMessage("error", String(e?.message || e), null, null));
     return;
   }
   running.set(id, w);
@@ -448,7 +462,7 @@ export function frameWorkerStart(base, onMessage, gpu) {
     // slot stays, and the failure is reported like a worker that died, after the caller has
     // recorded the index: frames then render on the page's thread (as with `?noworkers`).
     frameWorkers.push(null);
-    setTimeout(() => onMessage(index, undefined, undefined, String(e?.message || e || "frame worker failed")));
+    afterRegistration(() => onMessage(index, undefined, undefined, String(e?.message || e || "frame worker failed")));
     return index;
   }
   worker.onmessage = (e) => {
@@ -459,7 +473,7 @@ export function frameWorkerStart(base, onMessage, gpu) {
     onMessage(index, undefined, undefined, String(e.message || "frame worker failed"));
     worker.terminate();
   };
-  worker.postMessage({ type: "init", module: self.effectcraftModule ?? null, base, frames: true, gpu: !!gpu });
+  worker.postMessage({ type: "init", module: null, base, frames: true, gpu: !!gpu });
   frameWorkers.push(worker);
   return index;
 }
@@ -715,47 +729,30 @@ export function browsePickFiles(directory) {
   });
 }
 
-/// The page's WebGPU device was lost (#225): the canvas can't show anything new while the project
-/// stays open and editable. Say so over the stale picture, and offer to save the project (a
-/// download) and to reload; the reload first writes pending changes to browser storage, from
-/// which the session comes back when it is `kept` there.
-export function showDeviceLost(message, kept) {
-  if (document.getElementById("device-lost")) return;
-  const box = document.createElement("div");
-  box.id = "device-lost";
-  box.setAttribute("role", "alertdialog");
-  const title = document.createElement("strong");
-  title.textContent = "The graphics device was lost";
-  const text = document.createElement("p");
-  text.textContent =
-    "EffectCraft can't update the display any more. Your project is still open. " +
-    (kept ? "Reload to continue: the project and its unsaved changes come back." : "This session isn't kept in browser storage: save the project before you reload.");
-  const detail = document.createElement("small");
-  detail.textContent = message;
-  const save = document.createElement("button");
-  save.textContent = "Save Project";
-  save.onclick = () =>
-    self.effectcraft
-      .execute("file.save", {})
-      .catch(() => self.effectcraft.execute("file.saveAs", { path: "/Untitled Project.ecproj" }))
-      .catch((e) => (text.textContent = `Saving failed: ${e?.message || e}`));
-  const reload = document.createElement("button");
-  reload.textContent = "Reload";
-  reload.onclick = async () => {
-    reload.disabled = true;
-    try {
-      await self.effectcraft.flush();
-    } catch (e) {
-      text.textContent = `Writing to browser storage failed (${e?.message || e}). Save the project, or reload anyway and lose the changes.`;
-      reload.textContent = "Reload Anyway";
-      reload.disabled = false;
-      reload.onclick = () => location.reload();
-      return;
-    }
-    location.reload();
+/// The page owns error presentation and navigation.
+export function showDeviceLost(message) {
+  page?.canvas.dispatchEvent(new CustomEvent("effectcraft:failed", { detail: { error: message } }));
+}
+
+/// Stop both active and pooled workers before releasing their Rust closures.
+export function disposeHost() {
+  page?.lifetime.abort();
+  page = null;
+  audioStop();
+  if (ctx) ctx.close().catch(() => {});
+  ctx = kind = null;
+  posted = underruns = spOffset = startTime = 0;
+  const stop = (worker) => {
+    if (!worker) return;
+    worker.onmessage = worker.onerror = worker.onmessageerror = null;
+    worker.terminate();
   };
-  const buttons = document.createElement("div");
-  buttons.append(save, reload);
-  box.append(title, text, detail, buttons);
-  document.body.append(box);
+  for (const w of running.values()) stop(w.worker);
+  running.clear();
+  for (const w of idle.splice(0)) stop(w.worker);
+  for (const worker of frameWorkers.splice(0)) stop(worker);
+  jobGpu = null;
+  jobStats.length = 0;
+  folders.clear();
+  backend = null;
 }

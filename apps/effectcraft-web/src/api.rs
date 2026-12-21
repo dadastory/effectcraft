@@ -9,7 +9,7 @@ use effectcraft_ui_egui::ControlRequest;
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
-type Pending = (Receiver<Value>, js_sys::Function, js_sys::Function);
+type Pending = (Receiver<Value>, js_sys::Function, js_sys::Function, bool);
 
 thread_local! {
     static TX: RefCell<Option<Sender<ControlRequest>>> = const { RefCell::new(None) };
@@ -47,6 +47,9 @@ fn from_js(v: &JsValue) -> Value {
 /// `error`.
 #[wasm_bindgen]
 pub fn request(method: String, params: JsValue) -> js_sys::Promise {
+    if !crate::running() {
+        return js_sys::Promise::reject(&"not running".into());
+    }
     let params = from_js(&params);
     js_sys::Promise::new(&mut |resolve, reject| {
         let (req, rx) = ControlRequest::new(method.clone(), params.clone());
@@ -55,7 +58,7 @@ pub fn request(method: String, params: JsValue) -> js_sys::Promise {
             let _ = reject.call1(&JsValue::NULL, &JsValue::from_str("EffectCraft is not running yet"));
             return;
         }
-        PENDING.with(|p| p.borrow_mut().push((rx, resolve, reject)));
+        PENDING.with(|p| p.borrow_mut().push((rx, resolve, reject, method == "ui.inspect")));
         crate::repaint();
     })
 }
@@ -75,12 +78,15 @@ pub fn read_file(path: String) -> JsValue {
 /// Put bytes into the file table under `/<name>` and open (`.ecproj`) or import them. Resolves
 /// with the table path.
 #[wasm_bindgen(js_name = addFile)]
-pub fn add_file(name: String, data: js_sys::Uint8Array) -> String {
+pub fn add_file(name: String, data: js_sys::Uint8Array) -> Result<String, JsValue> {
+    if !crate::running() {
+        return Err("not running".into());
+    }
     let path = crate::files::path_for(&name);
     crate::files::put(&path, data.to_vec().into());
     let p = path.clone();
     crate::post(move |app| crate::open_or_import(app, vec![p]));
-    path
+    Ok(path)
 }
 
 /// Backend and build facts.
@@ -100,69 +106,29 @@ pub fn info() -> JsValue {
     to_js(&v)
 }
 
-/// Save the project to browser storage without downloading it: `path` (default: its current
-/// path, or `/<project name>.ecproj`). Resolves with `{path, bytes}`.
-#[wasm_bindgen(js_name = saveToBrowser)]
-pub fn save_to_browser(path: Option<String>) -> js_sys::Promise {
-    js_sys::Promise::new(&mut |resolve, reject| {
-        let path = path.clone();
-        crate::post(move |app| {
-            let p = path.or_else(|| app.session.path.clone()).unwrap_or_else(|| format!("/{}.ecproj", app.session.project_name()));
-            let p = if p.starts_with('/') { p } else { format!("/{p}") };
-            crate::files::save_quietly(&p);
-            match app.session.execute("file.saveAs", json!({"path": p})) {
-                Ok(v) => {
-                    let _ = resolve.call1(&JsValue::NULL, &to_js(&v));
-                }
-                Err(e) => {
-                    let _ = reject.call1(&JsValue::NULL, &JsValue::from_str(&e.to_string()));
-                }
-            }
-        });
-    })
-}
-
-/// What browser storage holds: `{backend, usage, quota, persisted, files: [{path, size,
-/// modified}], config: [name]}` (render outputs, which are not stored, are left out).
-#[wasm_bindgen(js_name = listStored)]
-pub async fn list_stored() -> JsValue {
-    let est = wasm_bindgen_futures::JsFuture::from(crate::persist::store_estimate()).await.map(|v| from_js(&v)).unwrap_or(json!({}));
-    let files: Vec<Value> = crate::files::STORE
-        .files()
-        .into_iter()
-        .filter(|f| f.3)
-        .map(|(path, size, modified, _)| json!({"path": path, "size": size, "modified": modified}))
-        .collect();
-    let config: Vec<Value> =
-        crate::files::STORE.lock().list(crate::store::CONFIG).into_iter().map(|(k, ..)| json!(k.trim_start_matches(crate::store::CONFIG))).collect();
-    let mut v = est;
-    v["files"] = json!(files);
-    v["config"] = json!(config);
-    v["pending"] = json!(crate::files::STORE.lock().has_pending());
-    to_js(&v)
-}
-
-/// Remove a stored file (media, project, auto-save), forgetting its accepted revision with
-/// it so a later job is not sent retained bytes. Resolves with whether it existed.
-#[wasm_bindgen(js_name = removeStored)]
-pub fn remove_stored(path: String) -> bool {
-    crate::files::remove_stored(&path)
-}
-
-/// Resolves once every change is written to browser storage; rejects when a write failed (it is
-/// tried again).
-#[wasm_bindgen]
-pub fn flush() -> js_sys::Promise {
-    crate::persist::flushed()
+pub(crate) fn disconnect() {
+    TX.take();
+    INFO.take();
+    for (_, _, reject, _) in PENDING.take() {
+        let _ = reject.call1(&JsValue::NULL, &"closed".into());
+    }
 }
 
 /// Settle the promises whose replies arrived (called every frame).
 pub(crate) fn poll_replies() {
     PENDING.with(|p| {
-        p.borrow_mut().retain(|(rx, resolve, reject)| match rx.try_recv() {
+        p.borrow_mut().retain(|(rx, resolve, reject, inspect)| match rx.try_recv() {
             Ok(v) => {
                 if v["ok"].as_bool() == Some(true) {
-                    let _ = resolve.call1(&JsValue::NULL, &to_js(&v["result"]));
+                    if *inspect {
+                        if let Some(selected) = v["result"]["selectedLayers"].as_array() {
+                            let _ = resolve.call1(&JsValue::NULL, &to_js(&json!({"selection":selected.len()})));
+                        } else {
+                            let _ = reject.call1(&JsValue::NULL, &"selection unavailable".into());
+                        }
+                    } else {
+                        let _ = resolve.call1(&JsValue::NULL, &to_js(&v["result"]));
+                    }
                 } else {
                     let msg = v["error"].as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
                     let _ = reject.call1(&JsValue::NULL, &JsValue::from_str(&msg));

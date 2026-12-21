@@ -143,9 +143,20 @@ impl Offload for WorkerOffload {
 
 /// Drop a job's handler (after the current call returns).
 fn end(id: u64) {
+    if !crate::running() {
+        return;
+    }
+    let session = crate::session_id();
     wasm_bindgen_futures::spawn_local(async move {
+        if session != crate::session_id() {
+            return;
+        }
         HANDLERS.with(|h| h.borrow_mut().remove(&id));
     });
+}
+
+pub(crate) fn disconnect() {
+    HANDLERS.take();
 }
 
 // worker side

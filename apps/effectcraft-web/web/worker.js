@@ -9,7 +9,7 @@
 //   it; a frame then takes several passes, awaiting the device's readbacks in between.
 // Messages are handled one at a time, in order: a frame awaiting its readbacks finishes before
 // the next message (a project sync, the next request) is looked at.
-import init, * as ec from "./effectcraft_web.js";
+import init, * as ec from "./editor.js";
 
 let ready = null;
 let queue = Promise.resolve();
@@ -24,7 +24,7 @@ self.onmessage = (e) => {
   const m = e.data;
   if (m.type === "init") {
     ready = (async () => {
-      await init({ module_or_path: m.module ?? new URL("effectcraft_web_bg.wasm", m.base) });
+      await init({ module_or_path: m.module ?? new URL("editor_bg.wasm", m.base) });
       ec.workerInit();
       if (m.frames) await ec.workerFrameInit(!!m.gpu);
       else await ec.workerJobInit(!!m.gpu);

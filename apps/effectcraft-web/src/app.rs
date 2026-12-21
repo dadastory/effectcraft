@@ -6,8 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use effectcraft_engine::Session;
 
-use crate::startup::Startup;
-use crate::{api, audio, browse, config_file, diskcache, files, frames, persist, storage, worker};
+use crate::{api, audio, files, worker};
 use effectcraft_ui_egui::EffectcraftApp;
 use serde_json::json;
 use wasm_bindgen::prelude::*;
@@ -15,7 +14,9 @@ use wasm_bindgen::prelude::*;
 #[wasm_bindgen(module = "/js/host.js")]
 extern "C" {
     #[wasm_bindgen(js_name = showDeviceLost)]
-    fn show_device_lost(message: &str, kept: bool);
+    fn show_device_lost(message: &str);
+    #[wasm_bindgen(js_name = disposeHost)]
+    fn dispose_host();
     #[wasm_bindgen(js_name = installCanvasShortcuts)]
     fn install_canvas_shortcuts(canvas: &web_sys::HtmlCanvasElement);
 }
@@ -34,14 +35,18 @@ pub(crate) fn set_worker() {
     WORKER.store(true, Ordering::Relaxed);
 }
 
-/// `rel` resolved against the page's URL (`worker.js`, `audio-worklet.js`); `""` = the page's
-/// folder.
+/// Resolve worklets and job workers relative to the pinned editor module.
 pub fn page_url(rel: &str) -> String {
-    let href = web_sys::window().and_then(|w| w.location().href().ok()).unwrap_or_default();
+    let href = BASE.with_borrow(Clone::clone);
     web_sys::Url::new_with_base(if rel.is_empty() { "./" } else { rel }, &href).map(|u| u.href()).unwrap_or_else(|_| rel.to_string())
 }
 
 thread_local! {
+    static RUNNER: eframe::WebRunner = eframe::WebRunner::new();
+    static MOUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static BASE: RefCell<String> = const { RefCell::new(String::new()) };
     static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
     static CTX: RefCell<Option<egui::Context>> = const { RefCell::new(None) };
 }
@@ -84,14 +89,6 @@ pub(crate) fn open_or_import(app: &mut EffectcraftApp, paths: Vec<String>) {
 /// The eframe app: the shared EffectCraft UI plus the browser host's per-frame duties.
 pub struct WebApp {
     pub app: EffectcraftApp,
-    /// Keep the session snapshot (off with `?empty`; off with an explicit `"demo"` startup until
-    /// the user's own work begins, see `demo_start`).
-    pub persist: bool,
-    /// Started on the demo by the config: the snapshot stays off, so the demo never replaces the
-    /// last visit's project, until the user opens a project from a file or edits the demo.
-    pub demo_start: bool,
-    /// The last title written to `document.title`.
-    pub document_title: String,
 }
 
 impl eframe::App for WebApp {
@@ -124,30 +121,10 @@ impl eframe::App for WebApp {
         // Undo/Redo (or a sibling edit) may need the prior accepted revision of a path whose
         // reload replaced it before the edit committed; swap it back before anything renders.
         files::reconcile_accepted(&self.app.session.project);
-        // eframe on the web ignores `ViewportCommand::Title`: the tab title follows the open document here.
-        if self.app.window_title() != self.document_title {
-            self.document_title = self.app.window_title().to_owned();
-            set_document_title(&self.document_title);
-        }
         api::poll_replies();
         // Render Queue outputs written this frame (here or by a worker) → downloads.
         files::flush_downloads();
-        // The user's own work after a demo start is worth keeping too: turn the snapshot on.
-        if self.demo_start && (self.app.session.path.is_some() || self.app.session.is_dirty()) {
-            self.demo_start = false;
-            self.persist = true;
-        }
-        // What a reload comes back to.
-        if self.persist {
-            // The app's monotonic clock: `ctx.input(|i| i.time)` is stale in a logic-only tick.
-            persist::snapshot(&self.app.session, self.app.now(), 1.0);
-        }
         api::set_info("gpu", json!({"compositor": self.app.gpu_adapter(), "viewerOnGpu": self.app.viewer_on_gpu()}));
-        api::set_info("frameWorkers", frames::stats());
-        // Settings ▸ Disk ▸ Disk Cache (frames in the Origin Private File System).
-        let d = &self.app.session.prefs.disk;
-        diskcache::configure(d.disk_cache_enabled, d.disk_cache_max_gb, storage::quota());
-        api::set_info("diskCache", diskcache::stats());
         self.app.finish_ime_logic(ctx);
         self.app.close_path(ctx);
     }
@@ -159,34 +136,10 @@ impl eframe::App for WebApp {
     }
 }
 
-/// The browser tab's title.
-fn set_document_title(title: &str) {
-    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-        doc.set_title(title);
-    }
-}
-
-fn query() -> Option<web_sys::UrlSearchParams> {
-    web_sys::window().and_then(|w| w.location().search().ok()).and_then(|s| web_sys::UrlSearchParams::new_with_str(&s).ok())
-}
-
-fn query_flag(name: &str) -> bool {
-    query().is_some_and(|p| p.has(name))
-}
-
-fn query_value(name: &str) -> Option<String> {
-    query().and_then(|p| p.get(name))
-}
-
-/// A session wired for the browser: media decoding from memory, expressions, scripting, Render
-/// Queue export to downloads, settings in browser storage, renders and analyses in workers.
+/// One in-memory session. No URL launch options, disk cache or prior document.
 pub fn session() -> Session {
     let pool = Arc::new(effectcraft_media::MediaPool::new());
     files::note_pool(&pool);
-    persist::register_media(&pool);
-    // Picture-clock revisions kept beside indexed replacements come back with the media,
-    // so a restored picture-clock edit is not stranded on bytes it cannot play.
-    files::restore_priors();
     Session {
         services: Arc::new(files::WebServices),
         footage: pool.clone(),
@@ -195,14 +148,7 @@ pub fn session() -> Session {
         expr_check: Some(effectcraft_expr::check_syntax),
         script: Some(effectcraft_host::script::runner),
         exporter: Some(Arc::new(worker::WebExporter)),
-        config: Some(Arc::new(persist::config())),
-        offload: (!query_flag("noworkers")).then(|| {
-            // Job workers render on a WebGPU device of their own (`?nogpuworkers`: their CPU).
-            worker::set_job_worker_gpu(!query_flag("nogpuworkers"));
-            Arc::new(worker::WorkerOffload) as Arc<dyn effectcraft_engine::offload::Offload>
-        }),
-        browser: Some(Arc::new(browse::WebBrowser)),
-        storage: Some(Arc::new(storage::WebStorage)),
+        offload: Some(Arc::new(worker::WorkerOffload)),
         ..Default::default()
     }
 }
@@ -245,48 +191,74 @@ fn install_hooks(app: &mut EffectcraftApp) {
     app.hooks.audio_devices = Some(Box::new(|| vec!["Browser default output".into()]));
 }
 
-/// Entry point (called by the page's bootstrap script once the wasm module is instantiated).
+pub(crate) fn session_id() -> u64 {
+    GENERATION.get()
+}
+pub(crate) fn running() -> bool {
+    ACTIVE.get() && !MOUNTING.get()
+}
+
 #[wasm_bindgen]
-pub async fn start(canvas_id: String) -> Result<(), JsValue> {
+pub fn destroy() {
+    ACTIVE.set(false);
+    if MOUNTING.get() {
+        return;
+    }
+    GENERATION.set(GENERATION.get().wrapping_add(1));
+    dispose_host();
+    RUNNER.with(eframe::WebRunner::destroy);
+    api::disconnect();
+    worker::disconnect();
+    ACTIONS.take();
+    CTX.take();
+    BASE.take();
+    files::reset();
+}
+
+#[wasm_bindgen]
+pub async fn start(canvas_id: String, asset_base: String) -> Result<(), JsValue> {
+    if MOUNTING.get() || ACTIVE.get() {
+        return Err("already running".into());
+    }
+    MOUNTING.set(true);
+    ACTIVE.set(true);
+    let result = mount(canvas_id, asset_base).await;
+    MOUNTING.set(false);
+    if !ACTIVE.get() || result.is_err() {
+        destroy();
+        result?;
+        return Err("mount cancelled".into());
+    }
+    Ok(())
+}
+
+async fn mount(canvas_id: String, asset_base: String) -> Result<(), JsValue> {
     eframe::WebLogger::init(log::LevelFilter::Info).ok();
-    // Match System follows `?lang=` in the address, then the browser's languages; a language
-    // chosen in Settings still wins.
     let navigator = web_sys::window().map(|w| w.navigator());
     let browser = navigator.iter().flat_map(|n| n.languages().iter().filter_map(|v| v.as_string()).collect::<Vec<_>>());
-    effectcraft_ui_egui::i18n::set_system_locales(query_value("lang"), browser.collect());
+    effectcraft_ui_egui::i18n::set_system_locales(None, browser.collect());
     let doc = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
     let canvas: web_sys::HtmlCanvasElement = doc.get_element_by_id(&canvas_id).ok_or("no canvas")?.dyn_into()?;
+    if canvas.get_attribute("data-host").as_deref() != Some("page") {
+        return Err("page canvas required".into());
+    }
+    let base = web_sys::Url::new_with_base("./", &asset_base)?;
+    if base.origin() != doc.location().ok_or("no location")?.origin()? {
+        return Err("foreign worker".into());
+    }
+    BASE.set(base.href());
     install_canvas_shortcuts(&canvas);
-    let empty = query_flag("empty");
-    let home = query_flag("home");
-    // Browser storage: settings, recent projects, imported media, saved projects, auto-saves and
-    // the last session come back.
-    // Monotonic (performance.now) rather than the wall clock: a system-time jump must not turn
-    // the storage-load report negative or huge.
-    let t0 = web_time::Instant::now();
-    let stored = match persist::load(&query_value("storage").unwrap_or_default()).await {
-        Ok(n) => n,
-        Err(e) => {
-            log::warn!("browser storage unavailable: {e}");
-            0
-        }
-    };
-    api::set_info("storage", json!({"backend": persist::backend(), "entries": stored, "loadMs": t0.elapsed().as_secs_f64() * 1000.0}));
     audio::install_unlock();
-    // `./effectcraft-config.json`: what to open on load.
-    // `?empty` and `?demo` decide by themselves, so they skip the request.
-    let startup = if empty || query_flag("demo") { Startup::default() } else { config_file::startup().await };
-    // An explicit `"demo"` start leaves the saved session alone until the user opens or edits something.
-    let keep_session = !empty && startup.keeps_session();
-    browse::restore();
-    diskcache::init();
-    storage::refresh();
-    let runner = eframe::WebRunner::new();
+    let id = session_id();
+    let runner = RUNNER.with(Clone::clone);
     runner
         .start(
-            canvas,
+            canvas.clone(),
             eframe::WebOptions::default(),
             Box::new(move |cc| {
+                if !ACTIVE.get() {
+                    return Err("mount cancelled".into());
+                }
                 effectcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
                 EffectcraftApp::install_ime_reset_hooks(&cc.egui_ctx);
                 CTX.with(|c| *c.borrow_mut() = Some(cc.egui_ctx.clone()));
@@ -301,65 +273,37 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
                             log::error!("{message}");
                         }
                     }));
-                    // The canvas can't present any more (#225): the page says so over it and
-                    // offers a reload, which brings the session back when browser storage keeps it.
                     let lost = gpu_failures.clone();
-                    let kept = keep_session && persist::backend() != "memory";
                     rs.device.set_device_lost_callback(move |reason, message| {
+                        if session_id() != id || !ACTIVE.get() {
+                            return;
+                        }
                         let message = format!("GPU device lost ({reason:?}): {message}");
                         lost.report(&message, true);
-                        show_device_lost(&message, kept);
+                        show_device_lost(&message);
                     });
                 }
-                let mut session = session();
-                session.load_settings();
-                // Scripts in Scripts/Startup run before a project opens.
-                let _ = session.execute("file.runStartupScripts", json!({}));
-                let recovery = session.begin_recovery();
-                // `?empty`: a blank project; `?demo`: the demo project; otherwise what the config's
-                // `startup` says (default: the last visit's project, the demo on a first visit).
-                let demo = query_flag("demo");
-                let restored = !empty && !demo && startup.restores() && persist::restore(&mut session);
-                if !restored && !empty && (demo || startup.demo_when_nothing_restored()) {
-                    let _ = session.execute("file.openDemoProject", json!({}));
-                }
-                api::set_info("restored", json!(restored));
-                // The ScriptUI panels open on the last visit open again.
-                let _ = session.execute("window.restoreScriptPanels", json!({}));
-                // Before the first tick can reload anything: which paths the restored
-                // project plays on the picture clock (the importer refuses indexed-only
-                // installs that would strand them), and the kept revision they need.
+                let session = session();
+                api::set_info("storage", json!({"backend": "memory"}));
+                api::set_info("restored", json!(false));
                 files::note_picture_paths(&session.project);
                 files::reconcile_accepted(&session.project);
                 let mut app = EffectcraftApp::new(session);
                 app.set_gpu_failure_bridge(gpu_failures);
-                app.ui.start_screen = home;
-                if let Some(r) = recovery.filter(|r| !restored && r.autosave.is_some()) {
-                    app.offer_recovery(r);
-                }
+                app.ui.start_screen = false;
                 install_hooks(&mut app);
-                // Viewer frames render in frame workers (`?frameworkers=N`, 0 or `?noworkers`:
-                // on the page's thread), each on its own WebGPU device where the browser has
-                // WebGPU in workers (`?nogpuworkers`: their CPU).
-                let n = if query_flag("noworkers") { 0 } else { query_value("frameworkers").and_then(|v| v.parse().ok()).unwrap_or(2usize).min(8) };
-                if n > 0 {
-                    app.frames.set_remote(Some(Arc::new(frames::WebFrames::start(n, !query_flag("nogpuworkers")))));
-                }
-                // Disk-cache entries name the accepted source the workers decoded, not a
-                // deferred replacement in the table.
                 app.frames.set_virtual_id(Arc::new(files::source_identity));
                 let (tx, rx) = std::sync::mpsc::channel();
                 api::set_sender(tx);
                 app = app.with_control(rx);
                 let backend = cc.wgpu_render_state.as_ref().map(|rs| format!("{:?}", rs.adapter.get_info().backend));
                 api::set_info("backend", json!(backend));
-                Ok(Box::new(WebApp { app, persist: keep_session, demo_start: !empty && !keep_session, document_title: String::new() }))
+                Ok(Box::new(WebApp { app }))
             }),
         )
         .await?;
-    // Hide the loading message once the app runs.
-    if let Some(el) = doc.get_element_by_id("loading") {
-        el.remove();
+    if !canvas.is_connected() {
+        return Err("mount cancelled".into());
     }
     Ok(())
 }

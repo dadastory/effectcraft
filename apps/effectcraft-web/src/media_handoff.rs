@@ -148,6 +148,12 @@ pub struct Accepted {
 }
 
 impl Accepted {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn reset(&self) {
+        self.map.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
     fn own_version(&self) -> u64 {
         OWN_VERSIONS | self.own.fetch_add(1, Ordering::Relaxed)
     }

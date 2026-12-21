@@ -120,7 +120,7 @@ fn defer_prior_clear(path: &str) {
 /// the table): deleting it before then would strand its picture-clock edit if the table
 /// write fails and the page closes.
 fn sync_prior_against(path: &str, table: Option<Arc<[u8]>>) -> bool {
-    if crate::is_worker() {
+    if crate::is_worker() || STORE.on_change.get().is_none() {
         return false;
     }
     // Measure an unmeasured accepted revision when the decision depends on its clock:
@@ -917,6 +917,25 @@ pub fn downloads_window(ctx: &egui::Context) {
     }
 }
 
+type Picker = (web_sys::HtmlInputElement, Closure<dyn FnMut()>);
+thread_local! { static PICKER: std::cell::RefCell<Option<Picker>> = const { std::cell::RefCell::new(None) }; }
+
+fn close_picker() {
+    if let Some((input, _)) = PICKER.take() {
+        input.set_onchange(None);
+    }
+}
+
+pub(crate) fn reset() {
+    close_picker();
+    *STORE.lock() = Default::default();
+    ACCEPTED.reset();
+    *deliveries() = Deliveries::new(PART_BYTES);
+    QUIET.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    *PICTURE_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+}
+
 /// Show the browser's file picker; `then` gets the picked files' table paths once they are read.
 pub fn pick(accept: &str, multiple: bool, then: impl FnOnce(Vec<String>) + 'static) -> Result<(), JsValue> {
     let doc = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
@@ -925,22 +944,28 @@ pub fn pick(accept: &str, multiple: bool, then: impl FnOnce(Vec<String>) + 'stat
     input.set_accept(accept);
     input.set_multiple(multiple);
     let inp = input.clone();
-    let on_change = Closure::once_into_js(move || {
+    let on_change = Closure::once(move || {
         let Some(list) = inp.files() else { return };
         read_files((0..list.length()).filter_map(|i| list.get(i)).collect(), then);
     });
-    input.add_event_listener_with_callback("change", on_change.unchecked_ref())?;
+    close_picker();
+    input.set_onchange(Some(on_change.as_ref().unchecked_ref()));
+    PICKER.set(Some((input.clone(), on_change)));
     input.click();
     Ok(())
 }
 
 /// Read browser files into the table (asynchronously); `then` gets their table paths.
 pub fn read_files(picked: Vec<web_sys::File>, then: impl FnOnce(Vec<String>) + 'static) {
+    let id = crate::session_id();
     wasm_bindgen_futures::spawn_local(async move {
         let mut paths = Vec::new();
         for f in picked {
             match wasm_bindgen_futures::JsFuture::from(f.array_buffer()).await {
                 Ok(buf) => {
+                    if id != crate::session_id() {
+                        return;
+                    }
                     let path = path_for(&f.name());
                     put(&path, js_sys::Uint8Array::new(&buf).to_vec().into());
                     paths.push(path);
@@ -948,6 +973,8 @@ pub fn read_files(picked: Vec<web_sys::File>, then: impl FnOnce(Vec<String>) + '
                 Err(e) => log::warn!("cannot read {}: {e:?}", f.name()),
             }
         }
-        then(paths);
+        if id == crate::session_id() {
+            then(paths);
+        }
     });
 }
